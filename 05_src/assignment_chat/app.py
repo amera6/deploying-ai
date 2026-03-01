@@ -13,14 +13,19 @@ def on_submit(user_msg, chat_history, state):
 
     refusal = check_and_refuse(user_msg)
     if refusal:
-        return chat_history + [(user_msg, refusal)], state
+        chat_history.append({"role": "user", "content": user_msg})
+        chat_history.append({"role": "assistant", "content": refusal})
+        return chat_history, state
 
     reply, state = route_and_respond(user_msg, state, chroma_path=CHROMA_PATH)
-    return chat_history + [(user_msg, reply)], state
+
+    chat_history.append({"role": "user", "content": user_msg})
+    chat_history.append({"role": "assistant", "content": reply})
+    return chat_history, state
 
 with gr.Blocks(title="QualBuddy") as demo:
     gr.Markdown("# QualBuddy — Epi Quals Study Buddy (Assignment 2)")
-    chatbot = gr.Chatbot(height=520)
+    chatbot = gr.Chatbot(height=520, type="messages")
     msg = gr.Textbox(placeholder="Try: 'Quiz me on proportional odds' or 'Explain multinomial logistic regression'")
     st = gr.State(new_state())
     btn = gr.Button("Send")
