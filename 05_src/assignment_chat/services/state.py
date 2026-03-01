@@ -14,6 +14,7 @@ class QualBuddyState:
     mastery: Dict[str, TopicStats] = field(default_factory=dict)
     last_topic: Optional[str] = None
     last_quiz: Optional[dict] = None
+    last_api_results: List[dict] = field(default_factory=list)
     mode: str = "ask"  # ask | drill
 
 def new_state() -> QualBuddyState:
