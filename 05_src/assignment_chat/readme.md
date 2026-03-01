@@ -80,10 +80,10 @@ Place study files in:
 
 `05_src/assignment_chat/data/corpus/`
 
-This demo corpus includes:
+This demo corpus includes four markdown notes from my own study deck:
 
-* `CHL5407H Week 03 Lecture.pdf`
-* `CHL5407H Week 04 Lecture.pdf`
+* `Data Cleaning.md`
+* `Generalized Linear Models.md`
 * `Binomial Logistic Regression.md`
 * `Categorical Data Analysis for Epidemiologic Studies.md`
 

@@ -6,7 +6,6 @@ from openai import OpenAI
 DEFAULT_BASE_URL = "https://k7uffyg03f.execute-api.us-east-1.amazonaws.com/prod/openai/v1"
 
 def get_openai_client() -> OpenAI:
-    # This resolves to .../05_src/.secrets from .../05_src/assignment_chat/services/openai_client.py
     secrets_path = Path(__file__).resolve().parents[2] / ".secrets"
     env_path = Path(__file__).resolve().parents[2] / ".env"
 

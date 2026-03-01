@@ -159,20 +159,38 @@ STUDY SNIPPETS:
 {context_block}
 
 TASK:
-Answer the user's question using ONLY the snippets.
+Answer the user's question using ONLY the snippets. If the snippets do not contain enough information, say:
+"Not in the provided notes: <what is missing>"
+
+"Do not add outside facts. If the notes are silent, ask 1 clarification question or say what to upload."
 
 RESPONSE FORMAT (use these exact headings):
-1) Model setup (include the cumulative-logit equation and define each term)
-2) Interpretation (what β means; what the odds ratio means; note what happens when J=2)
-3) Proportional odds assumption (state it precisely + why it matters)
-4) How to check + what to do if violated (name at least 2 checks + 2 remedies)
+
+1) Direct answer
+- 4-8 sentences maximum.
+- Be specific. Avoid generic filler.
+
+2) Key concepts (from the notes)
+- 3-6 bullets.
+- Each bullet must include an inline citation like [S2].
+
+3) If a model/equation is relevant
+- Include the model form OR equation ONLY if it appears in the snippets or is explicitly referenced there.
+- Define symbols in plain language.
+- Otherwise write: "Not needed for this question based on the provided notes."
+
+4) Practical checklist / workflow
+- 4-8 bullets that a student could apply (e.g., steps for data cleaning, choosing a link function, interpreting coefficients).
+- Each bullet should be grounded in the snippets with citations where possible.
+
+5) Quick self-test
+- Two questions:
+  - One conceptual (“why/when”)
+  - One applied (“given a scenario, what would you do?”)
 
 CITATIONS:
-- Whenever you use a snippet, cite it like [S3] inline.
-- Use at least 3 citations.
-
-END WITH:
-- 2 check-for-understanding questions (not yes/no)
+- Cite snippets inline as [S#] for any claim drawn from the notes.
+- Use at least 3 citations total.
 
 USER QUESTION:
 {user_msg}
