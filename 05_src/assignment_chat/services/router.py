@@ -14,25 +14,12 @@ MODEL = os.getenv("QUALBUDDY_MODEL", "gpt-4o-mini")
 
 
 def _looks_like_api_lookup(msg: str) -> bool:
-    m = msg.lower()
+    m = msg.lower().strip()
     return "doi" in m or m.startswith("lookup") or "openalex" in m or "paper" in m
 
-
 def _looks_like_drill(msg: str) -> bool:
-    m = msg.lower()
-    return any(
-        w in m
-        for w in [
-            "quiz",
-            "drill",
-            "test me",
-            "flashcards",
-            "fill in the blank",
-            "export",
-            "progress",
-            "a1=",
-        ]
-    )
+    m = msg.lower().strip()
+    return any(w in m for w in ["quiz", "drill", "test me", "flashcards", "fill in the blank", "export", "progress", "a1="])
 
 
 def route_and_respond(user_msg: str, state: QualBuddyState, chroma_path: str) -> tuple[str, QualBuddyState]:
