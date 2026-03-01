@@ -10,7 +10,7 @@ from openai import OpenAI
 from services.openai_client import get_openai_client
 
 
-# Load course secrets (adjust path if your .secrets is elsewhere)
+# Load course secrets 
 load_dotenv(Path(__file__).resolve().parents[1] / ".secrets")
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")  # optional
 
