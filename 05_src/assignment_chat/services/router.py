@@ -1,79 +1,141 @@
 import os
 import json
 import re
-from typing import Any
+from typing import Any, Optional
 
 from services.rag import ask_rag
-from services.api_lookup import openalex_search
+from services.api_lookup import openalex_search, openalex_get_work
 from services.state import QualBuddyState, update_mastery, weakest_topics
 from services.drill_tools import DrillSet, export_drill_markdown
 from services.openai_client import get_openai_client
-from services.api_lookup import openalex_search, openalex_get_work
 
 MODEL = os.getenv("QUALBUDDY_MODEL", "gpt-4o-mini")
 
 
+# ---------------------- API routing helpers (Service 1) ---------------------- #
+
+_DOI_RE = re.compile(r"(10\.\d{4,9}/[-._;()/:A-Z0-9]+)", re.IGNORECASE)
+
+def _extract_doi(msg: str) -> Optional[str]:
+    m = _DOI_RE.search(msg.strip())
+    return m.group(1) if m else None
+
 def _looks_like_api_lookup(msg: str) -> bool:
     m = msg.lower().strip()
-    return "doi" in m or m.startswith("lookup") or "openalex" in m or "paper" in m
+    return bool(re.match(r"^(lookup|look\s*up)\b", m)) or m.startswith("doi:") or ("openalex" in m)
+
+def _looks_like_pick(msg: str) -> Optional[int]:
+    m = re.search(r"\bpick\s+(\d+)\b", msg.lower())
+    return int(m.group(1)) if m else None
+
+
+# ---------------------- Drill routing helper (Service 3) ---------------------- #
 
 def _looks_like_drill(msg: str) -> bool:
     m = msg.lower().strip()
     return any(w in m for w in ["quiz", "drill", "test me", "flashcards", "fill in the blank", "export", "progress", "a1="])
 
 
+# ---------------------- Main router ---------------------- #
+
 def route_and_respond(user_msg: str, state: QualBuddyState, chroma_path: str) -> tuple[str, QualBuddyState]:
-    # -------- Service 1: API backend (OpenAlex) --------
-    def _looks_like_pick(msg: str) -> int | None:
-        m = re.search(r"\bpick\s+(\d+)\b", msg.lower())
-        return int(m.group(1)) if m else None
-
-    def route_and_respond(user_msg: str, state: QualBuddyState, chroma_path: str):
-        pick_n = _looks_like_pick(user_msg)
-        if pick_n is not None and state.last_api_results:
-            idx = pick_n - 1
-            if idx < 0 or idx >= len(state.last_api_results):
-                return f"Pick a number between 1 and {len(state.last_api_results)}.", state
-
-            chosen = state.last_api_results[idx]
-            # fetch fuller details (API call)
-            details = openalex_get_work(chosen["id"] or chosen["doi"] or chosen["openalex_id"])
-
-            # transform output (LLM-generated takeaways; do not print abstract verbatim)
-            client = get_openai_client()
-            prompt = f"""
-    Title: {details.get('title')}
-    Year: {details.get('year')}
-    Venue: {details.get('venue')}
-    Authors: {", ".join(details.get("authors") or [])}
-    Concepts: {", ".join(details.get("concepts") or [])}
-    Abstract (for you to read, do not quote verbatim): {details.get("abstract")}
-
-    Task:
-    Write 3 quals-relevant takeaways (methods/interpretation angle), plus 5 key terms.
-    Keep it concise. No verbatim copying from the abstract.
     """
-            resp = client.responses.create(
-                model=MODEL,
-                input=[
-                    {"role": "system", "content": "You are QualBuddy. Summarize and transform paper info into study takeaways."},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            return resp.output_text.strip(), state
+    Priority order:
+    1) DOI input -> OpenAlex get_work -> transformed takeaways (Service 1)
+    2) pick N -> use last_api_results -> transformed takeaways (Service 1)
+    3) lookup/search -> list results + store in state.last_api_results (Service 1)
+    4) drill -> tool calling loop (Service 3)
+    5) else -> RAG answer (Service 2)
+    """
 
-        if _looks_like_api_lookup(user_msg):
-            works = openalex_search(user_msg, n=3)
-            state.last_api_results = works
+    # -------- Service 1A: DOI-first (simplest + most reliable) --------
+    doi = _extract_doi(user_msg)
+    if doi:
+        details = openalex_get_work(doi)  # API call
 
-            if not works:
-                return "I couldn’t find anything in OpenAlex for that query. Try a DOI or a more exact title.", state
+        client = get_openai_client()
+        prompt = f"""
+        Title: {details.get('title')}
+        Year: {details.get('year')}
+        Venue: {details.get('venue')}
+        DOI: {doi}
+        Authors: {", ".join(details.get("authors") or [])}
+        Concepts: {", ".join(details.get("concepts") or [])}
+        Abstract (for you to read; do not quote verbatim): {details.get("abstract")}
 
-            lines = ["Top matches (OpenAlex):"]
-            for i, w in enumerate(works, 1):
-                lines.append(f"{i}) {w['title']} ({w.get('year')}) — {w.get('venue')} — DOI: {w.get('doi')}")
-            lines.append("\nReply with: pick 1 / pick 2 / pick 3 — and I’ll generate 3 quals-relevant takeaways.")
-            return "\n".join(lines), state
+        Task:
+        Write:
+        A) Citation line (Title — Venue (Year) — DOI)
+        B) 3 quals-relevant takeaways (each must be 1-2 sentences and start with an action verb like "Know", "Be able to", "Watch for")
+        C) 5 key terms (comma-separated)
+        D) 2 practice questions (one conceptual, one applied)
+
+        Strict rules:
+        - Use ONLY the information provided above. Do not add claims not supported by the metadata/abstract.
+        - Do NOT mention "qualitative research" unless it explicitly appears above.
+        - Do NOT paste the abstract verbatim.
+        - Keep it concise.
+        """
+        resp = client.responses.create(
+            model=MODEL,
+            input=[
+                {"role": "system", "content": "You are QualBuddy. You must not invent details beyond the provided metadata/abstract. Produce concise study takeaways."},
+                {"role": "user", "content": prompt},
+            ],
+        )
+        return resp.output_text.strip(), state
+
+    # -------- Service 1B: pick N from last API results --------
+    pick_n = _looks_like_pick(user_msg)
+    if pick_n is not None and getattr(state, "last_api_results", None):
+        idx = pick_n - 1
+        if idx < 0 or idx >= len(state.last_api_results):
+            return f"Pick a number between 1 and {len(state.last_api_results)}.", state
+
+        chosen = state.last_api_results[idx]
+        details = openalex_get_work(chosen.get("id") or chosen.get("doi") or chosen.get("openalex_id") or "")
+
+        client = get_openai_client()
+        prompt = f"""
+Title: {details.get('title')}
+Year: {details.get('year')}
+Venue: {details.get('venue')}
+Authors: {", ".join(details.get("authors") or [])}
+Concepts: {", ".join(details.get("concepts") or [])}
+Abstract (for you to read; do not quote verbatim): {details.get("abstract")}
+
+Task:
+Write:
+- 3 quals-relevant takeaways (methods/interpretation angle)
+- 5 key terms
+
+Rules:
+- Do NOT paste the abstract verbatim.
+- Keep it concise.
+"""
+        resp = client.responses.create(
+            model=MODEL,
+            input=[
+                {"role": "system", "content": "You are QualBuddy. Summarize and transform paper info into study takeaways."},
+                {"role": "user", "content": prompt},
+            ],
+        )
+        return resp.output_text.strip(), state
+
+    # -------- Service 1C: lookup/search (OpenAlex) --------
+    if _looks_like_api_lookup(user_msg):
+        works = openalex_search(user_msg, n=3)
+        # store so user can "pick 1"
+        state.last_api_results = works
+
+        if not works:
+            return "I couldn’t find anything in OpenAlex for that query. Try a DOI or a more exact title.", state
+
+        lines = ["Top matches (OpenAlex):"]
+        for i, w in enumerate(works, 1):
+            lines.append(f"{i}) {w.get('title')} ({w.get('year')}) — {w.get('venue')} — DOI: {w.get('doi')}")
+        lines.append("\nReply with: pick 1 / pick 2 / pick 3 — OR paste a DOI directly for takeaways.")
+        return "\n".join(lines), state
 
     # -------- Service 3: Tool-based (function calling) --------
     if _looks_like_drill(user_msg):
@@ -82,7 +144,6 @@ def route_and_respond(user_msg: str, state: QualBuddyState, chroma_path: str) ->
     # -------- Service 2: Semantic query (RAG) --------
     pack = ask_rag(user_msg, chroma_path=chroma_path, k=10, multi_query=True)
     snips = pack["snippets"]
-
     context_block = "\n\n".join([f"{s['id']} ({s['label']}):\n{s['text']}" for s in snips])
 
     client = get_openai_client()
@@ -121,11 +182,10 @@ USER QUESTION:
         model=MODEL,
         input=[{"role": "system", "content": sys}, {"role": "user", "content": user}],
     )
-    answer = resp.output_text.strip()
-    return answer, state
+    return resp.output_text.strip(), state
 
 
-# ---------------------- DRILL MODE: Function calling ---------------------- #
+# ---------------------- DRILL MODE: Function calling (Service 3) ---------------------- #
 
 TOOLS = [
     {
@@ -134,9 +194,7 @@ TOOLS = [
         "description": "Generate a 4-question drill set grounded in the provided study snippets.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "request": {"type": "string", "description": "The user's drill request."}
-            },
+            "properties": {"request": {"type": "string", "description": "The user's drill request."}},
             "required": ["request"],
             "additionalProperties": False,
         },
@@ -148,9 +206,7 @@ TOOLS = [
         "description": "Grade the user's answers (A1=...; A2=...; etc.) against the last generated drill and update mastery.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "answers": {"type": "string", "description": "User's answers, e.g. 'A1=B; A2=...; A3=...; A4=...'"}
-            },
+            "properties": {"answers": {"type": "string", "description": "User's answers, e.g. 'A1=a; A2=...; A3=b; A4=a'"}},
             "required": ["answers"],
             "additionalProperties": False,
         },
@@ -162,9 +218,7 @@ TOOLS = [
         "description": "Export the last drill set in Markdown so it can be shared.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "format": {"type": "string", "enum": ["markdown"], "description": "Export format."}
-            },
+            "properties": {"format": {"type": "string", "enum": ["markdown"], "description": "Export format."}},
             "required": ["format"],
             "additionalProperties": False,
         },
@@ -174,12 +228,7 @@ TOOLS = [
         "type": "function",
         "name": "show_progress",
         "description": "Show the user's weakest topics based on tracked performance.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        },
+        "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "strict": True,
     },
 ]
@@ -187,6 +236,7 @@ TOOLS = [
 
 def _normalize(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", s.lower().strip())
+
 
 def _extract_ineq(s: str):
     """
@@ -201,15 +251,17 @@ def _extract_ineq(s: str):
         return None
     return m.group(1), float(m.group(2))
 
-def _mcq_letter(ans: str) -> str | None:
+
+def _mcq_letter(ans: str) -> Optional[str]:
     m = re.match(r"\s*([a-d])\b", ans.strip().lower())
     return m.group(1) if m else None
+
 
 def _contains_keyphrase(user_a: str, key: str) -> bool:
     return _normalize(key) in _normalize(user_a)
 
+
 def _parse_answers(raw: str) -> list[str]:
-    # Accept formats like: "A1=B; A2=foo; A3=bar; A4=baz"
     matches = re.findall(r"A(\d+)\s*=\s*([^;]+)", raw, flags=re.IGNORECASE)
     if not matches:
         return []
@@ -267,15 +319,14 @@ def _grade_against_state(state: QualBuddyState, answers_raw: str) -> dict[str, A
     for i, q in enumerate(drill.questions):
         user_a = answers[i]
         key = q.answer_key
-
         ok = False
+
         if q.style == "mcq":
-            key_letter = (q.answer_key or "").strip().lower()[:1]   # expecting "a"/"b"/"c"/"d"
+            key_letter = (q.answer_key or "").strip().lower()[:1]
             user_letter = _mcq_letter(user_a)
             ok = (user_letter == key_letter)
 
         elif q.style == "fill_blank":
-            # try inequality equivalence first
             u = _extract_ineq(user_a)
             k = _extract_ineq(q.answer_key)
             if u and k:
@@ -283,12 +334,12 @@ def _grade_against_state(state: QualBuddyState, answers_raw: str) -> dict[str, A
             else:
                 ok = _contains_keyphrase(user_a, q.answer_key)
 
-        else:  # short
+        else:
             ok = _contains_keyphrase(user_a, q.answer_key)
 
         update_mastery(state, q.topic, ok)
-
         correct_n += int(ok)
+
         per_q.append(
             {
                 "q": i + 1,
@@ -303,11 +354,8 @@ def _grade_against_state(state: QualBuddyState, answers_raw: str) -> dict[str, A
     weak = weakest_topics(state, min_attempts=1, top_n=5)
     weak_list = [{"topic": t, "correct": s.correct, "attempts": s.attempts} for _, t, s in weak]
 
-    return {
-        "score": f"{correct_n}/{len(drill.questions)}",
-        "per_question": per_q,
-        "weakest_topics": weak_list,
-    }
+    return {"score": f"{correct_n}/{len(drill.questions)}", "per_question": per_q, "weakest_topics": weak_list}
+
 
 def _format_grade(tool_out: dict[str, Any]) -> str:
     if "error" in tool_out:
@@ -329,6 +377,7 @@ def _format_grade(tool_out: dict[str, Any]) -> str:
 
     return "\n".join(lines)
 
+
 def drill_mode(user_msg: str, state: QualBuddyState, chroma_path: str) -> tuple[str, QualBuddyState]:
     client = get_openai_client()
 
@@ -340,7 +389,6 @@ def drill_mode(user_msg: str, state: QualBuddyState, chroma_path: str) -> tuple[
     snips = pack["snippets"]
     context_block = "\n\n".join([f"{s['id']} ({s['label']}):\n{s['text']}" for s in snips])
 
-    # Force tool usage (this is the assignment requirement)
     instructions = (
         "You are QualBuddy DRILL CONTROLLER. You MUST call exactly one tool.\n"
         "Choose based on the user message:\n"
@@ -365,7 +413,6 @@ USER MESSAGE:
 
     input_list: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
 
-    # 1) Ask model (expect function_call)
     response = client.responses.create(
         model=MODEL,
         tools=TOOLS,
@@ -373,10 +420,8 @@ USER MESSAGE:
         input=input_list,
     )
 
-    # 2) Add model output items to context
     input_list += response.output
 
-    # 3) Execute tool calls
     for item in response.output:
         if item.type != "function_call":
             continue
@@ -394,24 +439,23 @@ USER MESSAGE:
 
         elif item.name == "export_last_drill":
             if not state.last_quiz:
-                tool_out = {"error": "No drill to export yet. Ask for a quiz first."}
-            else:
-                drill = DrillSet.model_validate(state.last_quiz)
-                tool_out = {"markdown": export_drill_markdown(drill)}
-                return tool_out["markdown"], state
+                return "No drill to export yet. Ask for a quiz first.", state
+            drill = DrillSet.model_validate(state.last_quiz)
+            return export_drill_markdown(drill), state
 
         elif item.name == "show_progress":
             weak_now = weakest_topics(state, min_attempts=1, top_n=5)
-            tool_out = {
-                "weakest_topics": [
-                    {"topic": t, "correct": s.correct, "attempts": s.attempts} for _, t, s in weak_now
-                ]
-            }
+            if not weak_now:
+                return "No progress yet — do a quiz first (e.g., 'Quiz me on proportional odds').", state
+            lines = ["Weakest topics (so far):"]
+            for _, t, s in weak_now:
+                lines.append(f"- {t}: {s.correct}/{s.attempts} correct")
+            lines.append("\nTry: 'Quiz me on <weakest topic> (hard)'.")
+            return "\n".join(lines), state
 
         else:
             tool_out = {"error": f"Unknown tool: {item.name}"}
 
-        # 4) Append tool output referencing call_id
         input_list.append(
             {
                 "type": "function_call_output",
@@ -420,16 +464,12 @@ USER MESSAGE:
             }
         )
 
-    # 5) Ask model to respond to user based on tool output
     final = client.responses.create(
         model=MODEL,
         tools=TOOLS,
         instructions=(
             "You are QualBuddy. Present the result to the user clearly and concisely.\n"
             "If you generated a drill: show Q1–Q4 without answer keys.\n"
-            "If you graded: show score + brief per-question feedback + weakest topics.\n"
-            "If you exported: output ONLY the markdown.\n"
-            "If progress: show weakest topics + what to drill next."
         ),
         input=input_list,
     )

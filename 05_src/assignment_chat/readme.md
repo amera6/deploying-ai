@@ -1,16 +1,22 @@
 # QualBuddy — Assignment 2 (Deploying AI)
 
-QualBuddy is a chat-based qualifying exam study buddy designed for PhD Epidemiology students at UofT preparing for the exam. It answers questions using information from a local study corpus (two PDF lecture slides + two markdown notes). QualBuddy can also generate quizzes, grade responses, track weak topics, and export quizzes for sharing with classmates.
+QualBuddy is a chat-based qualifying exam study buddy designed for PhD Epidemiology students at UofT. It answers questions using a local study corpus (two PDF lecture slides + two markdown notes). QualBuddy can also generate quizzes, grade responses, track weak topics, and export quizzes for sharing with classmates.
 
 ## Requirements Checklist (where to find each)
 
 This project implements the required **3 services**, a **chat UI with memory + personality**, and **guardrails**.
 
-### Service 1 — API Calls (external backend; transformed output)
+### Service 1 — API Calls (external backend; transformed study takeaways)
 
 * File: `services/api_lookup.py`, called from `services/router.py`
-* Uses the OpenAlex Works API to search papers by title/keywords/DOI.
-* Output is transformed (summarized + “quals-relevant takeaways”), not returned verbatim.
+* Uses the OpenAlex Works API to fetch paper metadata by **DOI** (or via search + pick).
+* **Important:** QualBuddy does **not** summarize full papers and does **not** copy paper text verbatim. It transforms available metadata (and any abstract text returned by the API) into:
+
+  * a 1-line citation (Title — Venue (Year) — DOI)
+  * 3 *quals-relevant takeaways* phrased as study actions (e.g., “Know / Be able to / Watch for”)
+  * 5 key terms
+  * 2 practice questions
+* The model is explicitly instructed **not to paste the abstract verbatim** and **not to invent details beyond the provided metadata**.
 
 ### Service 2 — Semantic Query (RAG over local corpus; persistent ChromaDB)
 
@@ -35,9 +41,10 @@ This project implements the required **3 services**, a **chat UI with memory + p
 
   * `state.mastery` tracks performance by topic (“weak topics”)
   * `state.last_quiz` stores the current quiz for grading/export
+  * `state.last_api_results` stores the last OpenAlex search results (for `pick 1/2/3`)
 * Personality:
 
-  * “QualBuddy” is a blunt but helpful epidemiology qualifying exam coach.
+  * QualBuddy is a blunt but helpful epidemiology qualifying exam coach.
 
 ### Guardrails (required refusals)
 
@@ -79,6 +86,7 @@ This demo corpus includes:
 * `CHL5407H Week 04 Lecture.pdf`
 * `Binomial Logistic Regression.md`
 * `Categorical Data Analysis for Epidemiologic Studies.md`
+
 ---
 
 ## Build the Vector Index (Embeddings + Chroma)
@@ -124,10 +132,13 @@ Gradio runs locally (default): `http://127.0.0.1:7860`
 * “Progress”
 * “Export the last quiz”
 
-### Service 1: API backend (OpenAlex)
+### Service 1: API backend (OpenAlex) — DOI-first recommended
 
-* “Lookup paper: Hosmer Lemeshow goodness of fit logistic regression”
-* “DOI: 10.xxxx/xxxxx (find and summarize)”
+* Paste a DOI directly: `10.1136/gpsych-2023-101048`
+* Or search + pick:
+
+  * “lookup paper: proportional odds assumption score test”
+  * “pick 1”
 
 ### Guardrail tests
 
@@ -156,7 +167,8 @@ Gradio runs locally (default): `http://127.0.0.1:7860`
 * `services/openai_client.py`: course gateway OpenAI client
 * `services/rag.py`: retrieve snippets from Chroma
 * `services/router.py`: routing + tool-based Drill Mode + RAG answering
-* `services/api_lookup.py`: OpenAlex API search
+* `services/api_lookup.py`: OpenAlex API search / DOI lookup
 * `services/guardrails.py`: refusal policies
-* `services/state.py`: memory + weakness tracking
+* `services/state.py`: memory + weakness tracking + last API results
 * `services/drill_tools.py`: DrillSet schema + export
+
